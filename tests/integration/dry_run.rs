@@ -5,6 +5,7 @@
 //! are not part of the repository, so this test needs them in place.
 #![cfg(feature = "binary")]
 
+use crate::common::TempDir;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,31 +14,6 @@ use std::process::{Command, Output};
 /// Returns the directory that holds the test photos.
 fn test_data() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/src")
-}
-
-/// A temporary directory that is removed when the value is dropped.
-struct TempDir {
-    root: PathBuf,
-}
-
-impl TempDir {
-    fn new(name: &str) -> TempDir {
-        let root =
-            std::env::temp_dir().join(format!("photo_sort_dry_run_{}_{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("create temp dir");
-        TempDir { root }
-    }
-
-    fn path(&self) -> &Path {
-        &self.root
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
 }
 
 /// Runs the tool in dry-run mode over the test photos and returns its output.

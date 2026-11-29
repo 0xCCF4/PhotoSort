@@ -1,59 +1,21 @@
 //! Tests for the planning of the target names.
 
 use crate::action::{ActionMode, ActualAction};
-use crate::analysis::exif2date::ExifDateType;
-use crate::analysis::filename2date::NaiveFileNameParser;
-use crate::analysis::name_formatters::{
-    BracketingFormattingPriority, FormatDuplicate, FormatExtension, FormatName,
-};
 use crate::sidecar::SourceFile;
 use crate::target_plan::{AnalyzedFile, Plan, PlanKind, Planner};
-use crate::testutils::TempDir;
-use crate::{AnalysisType, Analyzer, AnalyzerSettings};
+use crate::testutils::{plan_analyzer, plan_settings, write, TempDir};
+use crate::Analyzer;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn write(path: &Path, content: &[u8]) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent dir");
-    }
-    fs::write(path, content).expect("write file");
-}
-
 fn analyzer(target: &Path, action: ActionMode, format: &str) -> Analyzer {
-    let settings = AnalyzerSettings {
-        analysis_type: AnalysisType::OnlyName,
-        exif_date_type: ExifDateType::Creation,
-        time_zone: crate::analysis::time_zone::TimeZone::default(),
-        output_time_zone: crate::analysis::time_zone::TimeZone::default(),
-        source_dirs: Vec::new(),
-        target_dir: target.to_path_buf(),
-        recursive_source: true,
-        fast: false,
-        dont_follow_symlinked_dirs: false,
-        dont_follow_symlinked_files: false,
-        file_format: format.to_string(),
-        nodate_file_format: format.to_string(),
-        unknown_file_format: None,
-        bracketed_file_format: None,
-        date_format: "%Y%m%d-%H%M%S".to_string(),
-        bracketing_formatting: BracketingFormattingPriority::default(),
-        extensions: vec!["jpg".to_string()],
-        sidecar_extensions: Vec::new(),
-        #[cfg(feature = "video")]
-        video_extensions: vec!["mp4".to_string()],
-        action_type: action,
-        mkdir: false,
-        excluded_files: Vec::new(),
-        included_files: Vec::new(),
-    };
-
-    let mut analyzer = Analyzer::new(settings).expect("create analyzer");
-    analyzer.add_transformer(NaiveFileNameParser::default());
-    analyzer.add_formatter(FormatName::default());
-    analyzer.add_formatter(FormatDuplicate::default());
-    analyzer.add_formatter(FormatExtension::default());
-    analyzer
+    let mut settings = plan_settings(target, action, format);
+    settings.extensions = vec!["jpg".to_string()];
+    #[cfg(feature = "video")]
+    {
+        settings.video_extensions = vec!["mp4".to_string()];
+    }
+    plan_analyzer(settings)
 }
 
 fn analyzed(analyzer: &Analyzer, source: &Path) -> AnalyzedFile {
