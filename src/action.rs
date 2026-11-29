@@ -1,8 +1,8 @@
 use anyhow::{anyhow, Result};
-use log::{debug, error, info, trace};
+use log::{debug, error, info, trace, warn};
 use std::fmt::{Display, Formatter};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 /// `ActualAction` is an enumeration that defines the different types of actions that can be performed on a file.
@@ -141,8 +141,8 @@ pub fn file_action<P: AsRef<Path>, Q: AsRef<Path>>(
         ActionMode::Execute(ActualAction::Move) => move_file(source, target),
         ActionMode::Execute(ActualAction::Copy) => copy_file(source, target),
         ActionMode::Execute(ActualAction::Hardlink) => hardlink_file(source, target),
-        ActionMode::Execute(ActualAction::RelativeSymlink) => relative_symlink_file(source, target),
-        ActionMode::Execute(ActualAction::AbsoluteSymlink) => absolute_symlink_file(source, target),
+        ActionMode::Execute(ActualAction::RelativeSymlink) => symlink_file(source, target, true),
+        ActionMode::Execute(ActualAction::AbsoluteSymlink) => symlink_file(source, target, false),
         ActionMode::DryRun(action) => {
             dry_run(source, target, *action);
             Ok(())
@@ -204,25 +204,26 @@ fn copy_file<A: AsRef<Path>, B: AsRef<Path>>(source: A, target: B) -> Result<()>
     debug!("Copying {} -> {}", source.display(), target.display());
 
     reserve_target(target)?;
+    copy_into_reserved(source, target)
+}
 
-    if let Err(err) = copy_into_reserved(source, target) {
+/// Copies `source` over the reserved (and still empty) file `target`.
+///
+/// On failure the reserved file is removed again, so no partial copy stays
+/// behind.
+fn copy_into_reserved(source: &Path, target: &Path) -> Result<()> {
+    copy_with_times(source, target).map_err(|err| {
         let _ = fs::remove_file(target);
-        return Err(anyhow!(
+        anyhow!(
             "Failed to copy {} to {}: {err}",
             source.display(),
             target.display()
-        ));
-    }
-
-    Ok(())
+        )
+    })
 }
 
-/// Copies `source` over the reserved (and still empty) file `target` and applies
-/// the timestamps of the source file.
-fn copy_into_reserved<A: AsRef<Path>, B: AsRef<Path>>(source: A, target: B) -> std::io::Result<()> {
-    let source = source.as_ref();
-    let target = target.as_ref();
-
+/// Copies `source` to `target` and applies the timestamps of the source file.
+fn copy_with_times(source: &Path, target: &Path) -> std::io::Result<()> {
     let metadata = fs::metadata(source)?;
     let result = fs::copy(source, target)?;
 
@@ -259,14 +260,7 @@ fn move_file<A: AsRef<Path>, B: AsRef<Path>>(source: A, target: B) -> Result<()>
                 target.display()
             );
 
-            if let Err(err) = copy_into_reserved(source, target) {
-                let _ = fs::remove_file(target);
-                return Err(anyhow!(
-                    "Failed to copy {} to {}: {err}",
-                    source.display(),
-                    target.display()
-                ));
-            }
+            copy_into_reserved(source, target)?;
 
             fs::remove_file(source).map_err(|err| {
                 anyhow!(
@@ -303,36 +297,96 @@ fn hardlink_file<A: AsRef<Path>, B: AsRef<Path>>(source: A, target: B) -> Result
     }
 }
 
-fn relative_symlink_file<A: AsRef<Path>, B: AsRef<Path>>(source: A, target: B) -> Result<()> {
-    let source = source.as_ref();
-    let target = target.as_ref();
+/// Creates a symbolic link at `target` to `source`.
+///
+/// The link stores the canonical path of `source`. With `relative`, it stores
+/// that path relative to the directory that holds the link instead, so the link
+/// stays valid when the tree that holds both is moved.
+fn symlink_file(source: &Path, target: &Path, relative: bool) -> Result<()> {
+    let source = resolve(source)?;
+    let link_target = if relative {
+        relative_link_target(&source, target)?
+    } else {
+        source
+    };
 
     debug!(
         "Creating symlink {} -> {}",
-        source.display(),
-        target.display()
+        target.display(),
+        link_target.display()
     );
 
-    symlink::symlink_file(source, target).map_err(|err| {
+    symlink::symlink_file(&link_target, target).map_err(|err| {
         anyhow!(
             "Failed to create the symbolic link {} -> {}: {err}",
             target.display(),
-            source.display()
+            link_target.display()
         )
     })
 }
 
-fn absolute_symlink_file<A: AsRef<Path>, B: AsRef<Path>>(source: A, target: B) -> Result<()> {
-    let source = source.as_ref();
-    let target = target.as_ref();
+/// The path that a relative link at `target` stores to reach `source`.
+///
+/// The path starts at the directory where the link is placed, the parent
+/// directory of `target`, because the kernel resolves a relative link from
+/// there. That directory is canonicalized, so a link in a directory that is
+/// reached through a symbolic link still points to `source`.
+fn relative_link_target(source: &Path, target: &Path) -> Result<PathBuf> {
+    let directory = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "The symbolic link {} has no parent directory to be relative to",
+                target.display()
+            )
+        })?;
+    let directory = resolve(directory)?;
 
-    debug!(
-        "Creating symlink {} -> {}",
-        source.display(),
-        target.display()
-    );
-    let source = fs::canonicalize(source)
-        .map_err(|err| anyhow!("Failed to resolve the path {}: {err}", source.display()))?;
+    Ok(relative_path(&directory, source).unwrap_or_else(|| {
+        warn!(
+            "No relative path from {} to {}. The symbolic link {} stores the absolute path and breaks when the tree is moved.",
+            directory.display(),
+            source.display(),
+            target.display()
+        );
+        source.to_path_buf()
+    }))
+}
 
-    relative_symlink_file(&source, target)
+/// The path of `path` relative to `directory`.
+///
+/// Both paths are expected to be canonical. Returns `None` when they do not
+/// start with the same root, for example two drives on Windows, when
+/// `directory` contains a `..` component, or when `path` is `directory`
+/// itself.
+pub(crate) fn relative_path(directory: &Path, path: &Path) -> Option<PathBuf> {
+    let mut directory = directory.components().peekable();
+    let mut path = path.components().peekable();
+
+    if directory.peek() != path.peek() {
+        return None;
+    }
+    while directory.peek().is_some() && directory.peek() == path.peek() {
+        directory.next();
+        path.next();
+    }
+
+    let mut relative = PathBuf::new();
+    for component in directory {
+        match component {
+            Component::Normal(_) => relative.push(Component::ParentDir),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    relative.extend(path);
+
+    (!relative.as_os_str().is_empty()).then_some(relative)
+}
+
+/// Resolves `path` to its canonical form.
+fn resolve(path: &Path) -> Result<PathBuf> {
+    fs::canonicalize(path)
+        .map_err(|err| anyhow!("Failed to resolve the path {}: {err}", path.display()))
 }

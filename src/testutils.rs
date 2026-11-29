@@ -5,7 +5,11 @@
 
 use crate::action::{ActionMode, ActualAction};
 use crate::analysis::exif2date::ExifDateType;
-use crate::analysis::name_formatters::BracketingFormattingPriority;
+use crate::analysis::filename2date::NaiveFileNameParser;
+use crate::analysis::name_formatters::{
+    BracketedFormat, BracketingFormattingPriority, FormatDate, FormatDuplicate, FormatExtension,
+    FormatName,
+};
 use crate::{build_file_patterns, AnalysisType, Analyzer, AnalyzerSettings};
 use regex::Regex;
 use std::collections::HashSet;
@@ -235,4 +239,42 @@ pub fn nested_tree(name: &str) -> TempDir {
     dir.create_file(&format!("sub/{SUB_PHOTO}"));
     dir.create_file(&format!("sub/nested/{DEEP_PHOTO}"));
     dir
+}
+
+/// Writes `content` to `path` and creates its parent directories.
+pub fn write(path: &Path, content: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("Failed to create parent directory");
+    }
+    fs::write(path, content).expect("Failed to write test file");
+}
+
+/// Builds the settings for a planning test that sorts into `target`.
+///
+/// Every file is named with `format`. Dates are read from the file name and
+/// shown as `%Y%m%d-%H%M%S`. No source directory is set, because the tests
+/// hand the analysed files to the planner directly.
+pub fn plan_settings(target: &Path, action: ActionMode, format: &str) -> AnalyzerSettings {
+    let mut settings = settings(target, AnalyzerOptions::default());
+    settings.source_dirs = Vec::new();
+    settings.file_format = format.to_string();
+    settings.nodate_file_format = format.to_string();
+    settings.date_format = "%Y%m%d-%H%M%S".to_string();
+    settings.action_type = action;
+    settings
+}
+
+/// Builds an analyzer for a planning test from `settings`.
+///
+/// It reads the date from the file name and knows the `{name}`, `{dup}`,
+/// `{date}`, `{ext}` and `{bracket}` format specifiers.
+pub fn plan_analyzer(settings: AnalyzerSettings) -> Analyzer {
+    let mut analyzer = Analyzer::new(settings).expect("Failed to create analyzer");
+    analyzer.add_transformer(NaiveFileNameParser::default());
+    analyzer.add_formatter(BracketedFormat::default());
+    analyzer.add_formatter(FormatName::default());
+    analyzer.add_formatter(FormatDuplicate::default());
+    analyzer.add_formatter(FormatDate::default());
+    analyzer.add_formatter(FormatExtension::default());
+    analyzer
 }
