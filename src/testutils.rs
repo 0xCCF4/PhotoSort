@@ -99,6 +99,10 @@ pub struct AnalyzerOptions {
     pub fast: bool,
     /// Set the bracketed file format, which enables the bracketing mode.
     pub bracketed_file_format: Option<String>,
+    /// The photo extensions that can own a sidecar.
+    pub extensions: Vec<String>,
+    /// The extensions that a sidecar can have.
+    pub sidecar_extensions: Vec<String>,
 }
 
 /// Builds an `Analyzer` for the source directory `root`.
@@ -119,12 +123,19 @@ pub fn analyzer(root: &Path, included_files: Vec<Regex>, excluded_files: Vec<Reg
 ///
 /// `root` is used as the target directory.
 pub fn analyzer_with(root: &Path, options: AnalyzerOptions) -> Analyzer {
+    Analyzer::new(settings(root, options)).expect("Failed to create analyzer")
+}
+
+/// Builds the settings for `root` with the given options.
+///
+/// `root` is used as the target directory.
+pub fn settings(root: &Path, options: AnalyzerOptions) -> AnalyzerSettings {
     let source_dirs = if options.source_dirs.is_empty() {
         vec![root.to_path_buf()]
     } else {
         options.source_dirs
     };
-    Analyzer::new(AnalyzerSettings {
+    AnalyzerSettings {
         analysis_type: AnalysisType::OnlyName,
         exif_date_type: ExifDateType::Creation,
         source_dirs,
@@ -139,7 +150,8 @@ pub fn analyzer_with(root: &Path, options: AnalyzerOptions) -> Analyzer {
         bracketed_file_format: options.bracketed_file_format,
         date_format: String::new(),
         bracketing_formatting: BracketingFormattingPriority::default(),
-        extensions: Vec::new(),
+        extensions: options.extensions,
+        sidecar_extensions: options.sidecar_extensions,
         time_zone: crate::analysis::time_zone::TimeZone::default(),
         output_time_zone: crate::analysis::time_zone::TimeZone::default(),
         #[cfg(feature = "video")]
@@ -148,8 +160,7 @@ pub fn analyzer_with(root: &Path, options: AnalyzerOptions) -> Analyzer {
         mkdir: false,
         excluded_files: options.excluded_files,
         included_files: options.included_files,
-    })
-    .expect("Failed to create analyzer")
+    }
 }
 
 /// Builds wildcard patterns without a regular expression part.
@@ -157,8 +168,8 @@ pub fn patterns(wildcards: &[&str]) -> Vec<Regex> {
     build_file_patterns(wildcards, [] as [&str; 0], false).expect("Invalid test pattern")
 }
 
-/// Scans the source directories of `analyzer` and returns the files sorted.
-pub fn find(analyzer: &Analyzer, recursive: bool) -> Vec<PathBuf> {
+/// Scans the source directories of `analyzer` and returns the units sorted.
+pub fn find_units(analyzer: &Analyzer, recursive: bool) -> Vec<crate::sidecar::SourceFile> {
     let mut files = Vec::new();
     let mut visited_paths = HashSet::new();
     for source in analyzer.settings.source_dirs.clone() {
@@ -166,8 +177,16 @@ pub fn find(analyzer: &Analyzer, recursive: bool) -> Vec<PathBuf> {
             .find_files_in_source(source, recursive, &mut visited_paths, &mut files)
             .expect("Failed to scan source directory");
     }
-    files.sort();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
     files
+}
+
+/// Scans the source directories of `analyzer` and returns the files sorted.
+pub fn find(analyzer: &Analyzer, recursive: bool) -> Vec<PathBuf> {
+    find_units(analyzer, recursive)
+        .into_iter()
+        .map(|unit| unit.path)
+        .collect()
 }
 
 /// Returns the file paths relative to `root`, sorted, with `/` as separator.

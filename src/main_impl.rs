@@ -9,6 +9,7 @@ use photo_sort::analysis::bracketed::get_bracketing_info;
 use photo_sort::analysis::exif2date::ExifDateType;
 use photo_sort::analysis::name_formatters::{BracketInfo, BracketingFormattingPriority};
 use photo_sort::analysis::time_zone::TimeZone;
+use photo_sort::sidecar::{SharedSidecars, SourceFile};
 use photo_sort::target_plan::{AnalyzedFile, Planner};
 use photo_sort::{action, build_file_patterns, AnalysisType, Analyzer, BracketEXIFInformation};
 use regex::Regex;
@@ -151,6 +152,20 @@ struct Arguments {
     /// A comma separated list of file extensions to include in the analysis.
     #[arg(short, long, alias= "ext", default_value = "jpg,jpeg,png,tiff,heif,heic,avif,webp,cr2,cr3,nef,arw,raf,orf,rw2,dng", value_delimiter = ',', num_args = 0..)]
     extensions: Vec<String>,
+    /// A comma separated list of file extensions of sidecar files. A sidecar stores the edits
+    /// and the tags of a photo. An example is the XMP file that darktable or Lightroom writes
+    /// next to a RAW file. A sidecar has no date of its own, so it is sorted together with the
+    /// photo it belongs to: it gets the target directory and the target name of the photo, and
+    /// the sidecar extension stays appended. Both `photo.cr2.xmp` and `photo.xmp` are recognised,
+    /// and the form of the source name is kept. When the photo gets a `{dup}` number, the sidecar
+    /// gets the same one. A `photo.xmp` next to `photo.cr2` and `photo.jpg` belongs to both and is
+    /// sorted when both get the same target name. A sidecar is left in place when it has no photo
+    /// of the same name in its directory, when its photo is not sorted, when an exclude pattern
+    /// matches it, or when its target holds a different sidecar of the same photo. The list must
+    /// not overlap the photo or video extension lists. Leave the list empty to turn the sidecar
+    /// handling off.
+    #[arg(long, alias = "sidecar_ext", alias = "sidecar_extensions", default_value = "xmp,acr,aae", value_delimiter = ',', num_args = 0..)]
+    sidecar_extensions: Vec<String>,
     #[cfg(feature = "video")]
     /// A comma separated list of video extensions to include in the analysis.
     #[arg(long, alias = "video_extensions", default_value = "mp4,mov,avi", value_delimiter = ',', num_args = 0..)]
@@ -478,6 +493,7 @@ pub fn main() {
         bracketed_file_format: args.bracketed_file_format,
         date_format: args.date_format.clone(),
         extensions: args.extensions.clone(),
+        sidecar_extensions: args.sidecar_extensions.clone(),
         mkdir: args.mkdir,
         action_type: if args.dry_run {
             action::ActionMode::DryRun(args.move_mode)
@@ -537,7 +553,7 @@ pub fn main() {
 
     debug!("Found {} files in source folders", files.len());
     if analyzer.settings.sorted_order() {
-        files.sort();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
         trace!("Sorting finished.");
     }
 
@@ -547,7 +563,12 @@ pub fn main() {
         .filter(|threads| *threads > 1);
 
     let bar = args.progress.then(|| {
-        let bar = ProgressBar::new(files.len() as u64);
+        let bar = ProgressBar::new(
+            files
+                .iter()
+                .map(|unit| 1 + unit.sidecars.len() as u64)
+                .sum(),
+        );
         bar.set_style(
             ProgressStyle::with_template(
                 "{spinner:.green} [{elapsed_precise}] [{wide_bar:.green/grey}] {pos}/{len} ({eta})",
@@ -562,10 +583,10 @@ pub fn main() {
     // The files that reach the analysis, with the bracketing information that
     // was derived for them. The bracketing runs before the analysis because a
     // bracketed photo set changes the target name of every file in the set.
-    let mut queue: Vec<(PathBuf, Option<BracketInfo<'static>>)> = Vec::new();
+    let mut queue: Vec<(SourceFile, Option<BracketInfo<'static>>)> = Vec::new();
 
     let files_len = files.len();
-    let mut bracketed_queue = VecDeque::<(PathBuf, BracketEXIFInformation)>::new();
+    let mut bracketed_queue = VecDeque::<(SourceFile, BracketEXIFInformation)>::new();
     let mut bracket_indices_used = std::collections::HashSet::new();
     let mut bracket_group_index = 1;
 
@@ -577,34 +598,39 @@ pub fn main() {
         None
     };
 
-    for (i, file) in files.into_iter().enumerate() {
+    for (i, unit) in files.into_iter().enumerate() {
         if let Some(bar) = &bar {
-            bar.set_message(format!("{}", file.display()));
+            bar.set_message(format!("{}", unit.path.display()));
         }
 
         #[allow(clippy::unnecessary_debug_formatting)]
         if bracket_mode {
-            let photo_file = match is_photo_extension(&file, &analyzer) {
+            let photo_file = match is_photo_extension(&unit.path, &analyzer) {
                 Ok(is_video) => is_video,
                 Err(e) => {
-                    eprintln!("The file {file:?} has an invalid file extension which can not be represented as a UTF-8 string. Error: {e}");
+                    eprintln!("The file {:?} has an invalid file extension which can not be represented as a UTF-8 string. Error: {e}", unit.path);
                     std::process::exit(exitcode::IOERR);
                 }
             };
             if !photo_file {
                 trace!(
-                    "File {file:?} is not detected as a photo file, skipping bracketing analysis"
+                    "File {:?} is not detected as a photo file, skipping bracketing analysis",
+                    unit.path
                 );
             }
             match photo_file
-                .then(|| get_bracketing_info(&file))
+                .then(|| get_bracketing_info(&unit.path))
                 .transpose()
                 .map(Option::flatten)
             {
                 Ok(Some(info)) => {
-                    trace!("File {file:?} is detected as a bracketed photo with index {} in its sequence", info.index);
+                    trace!(
+                        "File {:?} is detected as a bracketed photo with index {} in its sequence",
+                        unit.path,
+                        info.index
+                    );
                     let drain = if let Some(last) = bracketed_queue.back() {
-                        if last.0.parent() != file.parent() {
+                        if last.0.path.parent() != unit.path.parent() {
                             trace!("Detected end of bracket sequence: parent path mismatch");
                             true
                         } else if bracket_indices_used.contains(&info.index) {
@@ -633,7 +659,7 @@ pub fn main() {
                     }
 
                     bracket_indices_used.insert(info.index);
-                    bracketed_queue.push_back((file, info));
+                    bracketed_queue.push_back((unit, info));
                 }
                 Ok(None) => {
                     if !bracketed_queue.is_empty() {
@@ -649,16 +675,16 @@ pub fn main() {
                         );
                     }
 
-                    queue.push((file, None));
+                    queue.push((unit, None));
                 }
                 Err(e) => {
-                    error!("Error processing file {}: {e}", file.display());
+                    error!("Error processing file {}: {e}", unit.path.display());
 
-                    queue.push((file, None));
+                    queue.push((unit, None));
                 }
             }
         } else {
-            queue.push((file, None));
+            queue.push((unit, None));
         }
 
         if let Some(bar) = scan_bar {
@@ -683,7 +709,6 @@ pub fn main() {
         Some(threads) => run_batch(analyzer, queue, threads, bar.as_ref()),
         None => run_streaming(&analyzer, &queue, bar.as_ref()),
     }
-
     if let Some(bar) = &bar {
         bar.finish_with_message("Finished processing files");
     }
@@ -696,18 +721,25 @@ pub fn main() {
 /// is used.
 fn run_streaming(
     analyzer: &Analyzer,
-    queue: &[(PathBuf, Option<BracketInfo<'static>>)],
+    queue: &[(SourceFile, Option<BracketInfo<'static>>)],
     bar: Option<&ProgressBar>,
 ) {
-    for (i, (file, bracket_info)) in queue.iter().enumerate() {
-        let result = analyzer.run_file(file, bracket_info);
+    let mut shared = SharedSidecars::default();
+    let mut position = 0;
+    for (unit, bracket_info) in queue {
+        let result = analyzer.run_file(unit, bracket_info, &mut shared);
         if let Err(err) = result {
             error!("Error processing file: {err}");
         }
 
+        position += 1 + unit.sidecars.len() as u64;
         if let Some(bar) = bar {
-            bar.set_position(i as u64 + 1);
+            bar.set_position(position);
         }
+    }
+
+    for (sidecar, reason) in shared.unsorted() {
+        warn!("Sidecar {} was not sorted: {reason}", sidecar.display());
     }
 }
 
@@ -719,7 +751,7 @@ fn run_streaming(
 /// computed, which keeps the de-duplication independent of the timing.
 fn run_batch(
     analyzer: Analyzer,
-    queue: Vec<(PathBuf, Option<BracketInfo<'static>>)>,
+    queue: Vec<(SourceFile, Option<BracketInfo<'static>>)>,
     threads: usize,
     bar: Option<&ProgressBar>,
 ) {
@@ -735,12 +767,12 @@ fn run_batch(
 
     // Phase 1: analysis.
     let (sender, receiver) = channel();
-    for (index, (file, bracket)) in queue.into_iter().enumerate() {
+    for (index, (unit, bracket)) in queue.into_iter().enumerate() {
         let sender = sender.clone();
         let analyzer = analyzer.clone();
         pool.execute(move || {
-            let result = analyzer.analyze_context(&file);
-            if sender.send((index, file, bracket, result)).is_err() {
+            let result = analyzer.analyze_context(&unit.path);
+            if sender.send((index, unit, bracket, result)).is_err() {
                 error!("Failed to send the analysis result to the planning thread");
             }
         });
@@ -749,20 +781,22 @@ fn run_batch(
 
     let mut analyzed: Vec<Option<AnalyzedFile>> = (0..total).map(|_| None).collect();
 
-    for (index, file, bracket, result) in receiver.iter() {
+    for (index, unit, bracket, result) in receiver.iter() {
         match result {
             Ok(Some(info)) => {
                 analyzed[index] = Some(AnalyzedFile {
-                    source: file,
+                    unit,
                     info,
                     bracket,
                 });
             }
             Ok(None) => {
-                trace!("File {} was skipped", file.display());
+                trace!("File {} was skipped", unit.path.display());
+                unit.report_unplanned_sidecars("the photo was skipped");
             }
             Err(err) => {
-                error!("Error analyzing file {}: {err}", file.display());
+                error!("Error analyzing file {}: {err}", unit.path.display());
+                unit.report_unplanned_sidecars("the analysis of the photo failed");
             }
         }
 
@@ -775,7 +809,7 @@ fn run_batch(
     // skipped only when the user asks for speed with --fast.
     let mut analyzed: Vec<_> = analyzed.into_iter().flatten().collect();
     if analyzer.settings.sorted_order() {
-        analyzed.sort_by(|a, b| a.source.cmp(&b.source));
+        analyzed.sort_by(|a, b| a.unit.path.cmp(&b.unit.path));
         trace!("Sorted {} analysed files before planning", analyzed.len());
     }
 
@@ -788,36 +822,41 @@ fn run_batch(
     // Phase 3: execution.
     if let Some(bar) = bar {
         bar.set_position(0);
-        bar.set_length(plan.entries.len() as u64);
+        bar.set_length(plan.entries().len() as u64);
         bar.set_message("Writing");
     }
 
+    // A photo and its sidecars form one job, so a sidecar is executed only
+    // after its photo succeeded.
     let (done_sender, done_receiver) = channel();
-    for entry in plan.entries {
+    for unit in plan.units {
         let done_sender = done_sender.clone();
         let analyzer = analyzer.clone();
         pool.execute(move || {
-            if let Err(err) = analyzer.execute_entry(&entry) {
-                error!("Error processing file {}: {err}", entry.source.display());
+            if let Err(err) = analyzer.execute_unit(&unit) {
+                error!(
+                    "Error processing file {}: {err}",
+                    unit.entries[0].source.display()
+                );
             }
-            let _ = done_sender.send(());
+            let _ = done_sender.send(unit.entries.len() as u64);
         });
     }
     drop(done_sender);
 
-    for () in done_receiver.iter() {
+    for done in done_receiver.iter() {
         if let Some(bar) = bar {
-            bar.inc(1);
+            bar.inc(done);
         }
     }
 }
 
 #[allow(clippy::similar_names)]
 fn drain_bracketed_queue(
-    queue: &mut VecDeque<(PathBuf, BracketEXIFInformation)>,
+    queue: &mut VecDeque<(SourceFile, BracketEXIFInformation)>,
     index_list: &mut std::collections::HashSet<u32>,
     analyzer: &Analyzer,
-    output: &mut Vec<(PathBuf, Option<BracketInfo<'static>>)>,
+    output: &mut Vec<(SourceFile, Option<BracketInfo<'static>>)>,
     bar: Option<&ProgressBar>,
     target_progress: usize,
     group_index: &mut usize,
@@ -828,8 +867,8 @@ fn drain_bracketed_queue(
     }
 
     let mut list = Vec::with_capacity(queue.len());
-    while let Some((file, info)) = queue.pop_front() {
-        list.push((file, info));
+    while let Some((unit, info)) = queue.pop_front() {
+        list.push((unit, info));
     }
     list.sort_by_key(|a| a.1.index);
 
@@ -837,32 +876,32 @@ fn drain_bracketed_queue(
     let last = list.last().unwrap();
     let sequence_length = list.len();
 
-    let analysis_first = match analyzer.analyze_context(&first.0) {
+    let analysis_first = match analyzer.analyze_context(&first.0.path) {
         Ok(Some(analysis)) => Some(Arc::new(analysis)),
         Ok(None) => None,
         Err(err) => {
             warn!(
                 "Error analyzing first file of bracketing sequence {}: {err}",
-                last.0.display()
+                last.0.path.display()
             );
             None
         }
     };
-    let analysis_last = match analyzer.analyze_context(&last.0) {
+    let analysis_last = match analyzer.analyze_context(&last.0.path) {
         Ok(Some(analysis)) => Some(Arc::new(analysis)),
         Ok(None) => None,
         Err(err) => {
             warn!(
                 "Error analyzing last file of bracketing sequence {}: {err}",
-                last.0.display()
+                last.0.path.display()
             );
             None
         }
     };
 
     let info = BracketInfo {
-        first: first.0.clone(),
-        last: last.0.clone(),
+        first: first.0.path.clone(),
+        last: last.0.path.clone(),
         sequence_number: 0,
         sequence_length,
         group_index: *group_index,
@@ -871,10 +910,10 @@ fn drain_bracketed_queue(
     };
     *group_index += 1;
 
-    for (i, file) in list.iter().enumerate() {
+    for (i, unit) in list.iter().enumerate() {
         let mut info = info.clone();
-        info.sequence_number = file.1.index;
-        output.push((file.0.clone(), Some(info)));
+        info.sequence_number = unit.1.index;
+        output.push((unit.0.clone(), Some(info)));
 
         if let Some(bar) = bar {
             bar.set_position(target_progress.saturating_sub(list.len() - 1 - i) as u64);

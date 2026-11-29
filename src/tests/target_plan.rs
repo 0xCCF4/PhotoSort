@@ -6,6 +6,7 @@ use crate::analysis::filename2date::NaiveFileNameParser;
 use crate::analysis::name_formatters::{
     BracketingFormattingPriority, FormatDuplicate, FormatExtension, FormatName,
 };
+use crate::sidecar::SourceFile;
 use crate::target_plan::{AnalyzedFile, Plan, PlanKind, Planner};
 use crate::testutils::TempDir;
 use crate::{AnalysisType, Analyzer, AnalyzerSettings};
@@ -38,6 +39,7 @@ fn analyzer(target: &Path, action: ActionMode, format: &str) -> Analyzer {
         date_format: "%Y%m%d-%H%M%S".to_string(),
         bracketing_formatting: BracketingFormattingPriority::default(),
         extensions: vec!["jpg".to_string()],
+        sidecar_extensions: Vec::new(),
         #[cfg(feature = "video")]
         video_extensions: vec!["mp4".to_string()],
         action_type: action,
@@ -60,7 +62,7 @@ fn analyzed(analyzer: &Analyzer, source: &Path) -> AnalyzedFile {
         .expect("analyze file")
         .expect("file is not skipped");
     AnalyzedFile {
-        source: source.to_path_buf(),
+        unit: SourceFile::new(source.to_path_buf()),
         info,
         bracket: None,
     }
@@ -94,11 +96,11 @@ fn identical_sources_are_deduplicated() {
         "unexpected errors: {:?}",
         plan.errors
     );
-    assert_eq!(plan.entries.len(), 2);
-    assert_eq!(plan.entries[0].kind, PlanKind::Action);
-    assert_eq!(plan.entries[1].kind, PlanKind::DropDuplicate);
-    assert_eq!(plan.entries[0].target, plan.entries[1].target);
-    assert_eq!(plan.entries[0].target.file_name().unwrap(), "a.jpg");
+    assert_eq!(plan.entries().len(), 2);
+    assert_eq!(plan.entries()[0].kind, PlanKind::Action);
+    assert_eq!(plan.entries()[1].kind, PlanKind::DropDuplicate);
+    assert_eq!(plan.entries()[0].target, plan.entries()[1].target);
+    assert_eq!(plan.entries()[0].target.file_name().unwrap(), "a.jpg");
 }
 
 #[test]
@@ -124,11 +126,11 @@ fn different_sources_get_dup_numbers() {
         "unexpected errors: {:?}",
         plan.errors
     );
-    assert_eq!(plan.entries.len(), 2);
-    assert_eq!(plan.entries[0].kind, PlanKind::Action);
-    assert_eq!(plan.entries[1].kind, PlanKind::Action);
-    assert_eq!(plan.entries[0].target.file_name().unwrap(), "a.jpg");
-    assert_eq!(plan.entries[1].target.file_name().unwrap(), "a-1.jpg");
+    assert_eq!(plan.entries().len(), 2);
+    assert_eq!(plan.entries()[0].kind, PlanKind::Action);
+    assert_eq!(plan.entries()[1].kind, PlanKind::Action);
+    assert_eq!(plan.entries()[0].target.file_name().unwrap(), "a.jpg");
+    assert_eq!(plan.entries()[1].target.file_name().unwrap(), "a-1.jpg");
 }
 
 #[test]
@@ -149,7 +151,7 @@ fn missing_dup_format_reports_an_error() {
     );
     let plan = plan_of(&analyzer, &[first, second]);
 
-    assert_eq!(plan.entries.len(), 1);
+    assert_eq!(plan.entries().len(), 1);
     assert_eq!(plan.errors.len(), 1);
     assert!(plan.errors[0].1.contains("already exists"));
 }
@@ -175,9 +177,9 @@ fn identical_existing_target_is_a_duplicate() {
         "unexpected errors: {:?}",
         plan.errors
     );
-    assert_eq!(plan.entries.len(), 1);
-    assert_eq!(plan.entries[0].kind, PlanKind::DropDuplicate);
-    assert_eq!(plan.entries[0].target.file_name().unwrap(), "a.jpg");
+    assert_eq!(plan.entries().len(), 1);
+    assert_eq!(plan.entries()[0].kind, PlanKind::DropDuplicate);
+    assert_eq!(plan.entries()[0].target.file_name().unwrap(), "a.jpg");
 }
 
 #[test]
@@ -201,9 +203,9 @@ fn different_existing_target_gets_a_dup_number() {
         "unexpected errors: {:?}",
         plan.errors
     );
-    assert_eq!(plan.entries.len(), 1);
-    assert_eq!(plan.entries[0].kind, PlanKind::Action);
-    assert_eq!(plan.entries[0].target.file_name().unwrap(), "a-1.jpg");
+    assert_eq!(plan.entries().len(), 1);
+    assert_eq!(plan.entries()[0].kind, PlanKind::Action);
+    assert_eq!(plan.entries()[0].target.file_name().unwrap(), "a-1.jpg");
 }
 
 #[test]
@@ -225,8 +227,8 @@ fn hardlinked_sources_are_deduplicated() {
     );
     let plan = plan_of(&analyzer, &[first, second]);
 
-    assert_eq!(plan.entries.len(), 2);
-    assert_eq!(plan.entries[1].kind, PlanKind::DropDuplicate);
+    assert_eq!(plan.entries().len(), 2);
+    assert_eq!(plan.entries()[1].kind, PlanKind::DropDuplicate);
 }
 
 #[test]
@@ -248,8 +250,8 @@ fn planned_order_decides_the_numbers() {
 
     // The first source in the plan wins the number, independent of its path.
     let plan = plan_of(&analyzer, &[second, first]);
-    assert_eq!(plan.entries[0].target.file_name().unwrap(), "a.jpg");
-    assert_eq!(plan.entries[1].target.file_name().unwrap(), "a-1.jpg");
+    assert_eq!(plan.entries()[0].target.file_name().unwrap(), "a.jpg");
+    assert_eq!(plan.entries()[1].target.file_name().unwrap(), "a-1.jpg");
 }
 
 #[test]
@@ -270,7 +272,7 @@ fn executing_the_plan_writes_one_file() {
     );
     let plan = plan_of(&analyzer, &[first, second]);
 
-    for entry in &plan.entries {
+    for entry in plan.entries() {
         analyzer.execute_entry(entry).expect("execute entry");
     }
 
@@ -297,7 +299,7 @@ fn move_mode_drops_the_duplicate_source() {
     );
     let plan = plan_of(&analyzer, &[first.clone(), second.clone()]);
 
-    for entry in &plan.entries {
+    for entry in plan.entries() {
         analyzer.execute_entry(entry).expect("execute entry");
     }
 
@@ -325,7 +327,7 @@ fn copy_mode_leaves_the_duplicate_source() {
     );
     let plan = plan_of(&analyzer, &[first.clone(), second.clone()]);
 
-    for entry in &plan.entries {
+    for entry in plan.entries() {
         analyzer.execute_entry(entry).expect("execute entry");
     }
 
@@ -350,12 +352,12 @@ fn a_target_that_appears_late_is_not_overwritten() {
         "{name}.{ext}",
     );
     let plan = plan_of(&analyzer, &[source]);
-    assert_eq!(plan.entries.len(), 1);
+    assert_eq!(plan.entries().len(), 1);
 
     write(&out.join("a.jpg"), b"other content");
 
     let err = analyzer
-        .execute_entry(&plan.entries[0])
+        .execute_entry(plan.entries()[0])
         .expect_err("must not overwrite a target that appeared late");
     let message = err.to_string();
 

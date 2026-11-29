@@ -26,6 +26,7 @@ The documentation can be found here: <https://docs.rs/photo_sort>
 - **Dry Run Mode**: Test the tool without making any changes to your files. The tool will print the actions it would
   take without actually executing them.
 - **Sort photos and videos**: `PhotoSort` can sort both photos and videos by their metadata.
+- **Sidecars**: A file that carries the edits of a photo, such as an XMP sidecar, is sorted together with the photo.
 - **Time zones**: Timezone offsets are extracted from the to be sorted files, if no offset is given cli args drive the interpretation.
 - **Bracketing Support**: `PhotoSort` can detect bracketed photo sets with different exposure levels and sort them together.
 - **File Inclusion/Exclusion**: You can specify which files to include or exclude from processing based on patterns or regular expressions.
@@ -228,6 +229,22 @@ Options:
           A comma separated list of file extensions to include in the analysis
           
           [default: jpg,jpeg,png,tiff,heif,heic,avif,webp,cr2,cr3,nef,arw,raf,orf,rw2,dng]
+
+      --sidecar-extensions [<SIDECAR_EXTENSIONS>...]
+          A comma separated list of file extensions of sidecar files. A sidecar stores the edits and
+          the tags of a photo. An example is the XMP file that darktable or Lightroom writes
+          next to a RAW file. A sidecar has no date of its own, so it is sorted together with the
+          photo it belongs to: it gets the target directory and the target name of the photo,
+          and the sidecar extension stays appended. Both `photo.cr2.xmp` and `photo.xmp` are
+          recognised, and the form of the source name is kept. When the photo gets a `{dup}`
+          number, the sidecar gets the same one. A `photo.xmp` next to `photo.cr2` and
+          `photo.jpg` belongs to both and is sorted when both get the same target name. A
+          sidecar is left in place when it has no photo of the same name in its directory, when
+          its photo is not sorted, when an exclude pattern matches it, or when its target holds
+          a different sidecar of the same photo. The list must not overlap the photo or video
+          extension lists. Leave the list empty to turn the sidecar handling off
+          
+          [default: xmp,acr,aae]
 
       --time-zone <TIME_ZONE>
           The time zone to assume when a file states no offset. When the file does not provide such
