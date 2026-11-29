@@ -1,7 +1,6 @@
 //! Tests for the interaction of `--fast` with the bracketing mode.
 
 use crate::testutils::{analyzer_with, AnalyzerOptions, TempDir};
-use std::path::PathBuf;
 
 fn scanned(dir: &TempDir, fast: bool, bracketed: bool) -> Vec<String> {
     let analyzer = analyzer_with(
@@ -21,7 +20,7 @@ fn scanned(dir: &TempDir, fast: bool, bracketed: bool) -> Vec<String> {
 
     files
         .into_iter()
-        .map(|path: PathBuf| path.display().to_string())
+        .map(|unit| unit.path.display().to_string())
         .collect()
 }
 

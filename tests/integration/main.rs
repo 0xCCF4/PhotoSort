@@ -4,3 +4,4 @@
 //! prints.
 
 mod dry_run;
+mod sidecars;

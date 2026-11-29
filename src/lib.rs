@@ -11,18 +11,19 @@ use anyhow::{anyhow, Result};
 use log::{debug, error, info, trace, warn};
 use regex::{Regex, RegexBuilder};
 use std::cmp::Ordering;
-use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::fs::{DirEntry, File};
 use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 pub mod action;
 pub mod analysis;
 pub mod name;
+pub mod sidecar;
 pub mod target_plan;
 #[doc(hidden)]
 pub mod testutils;
@@ -88,6 +89,7 @@ impl FromStr for AnalysisType {
 /// * `unknown_file_format` - An optional string that represents the target format of files not matching the list of extensions
 /// * `date_format` - A string that represents the format of the dates in the files to analyze.
 /// * `extensions` - A vector of strings that represent the file extensions to consider during analysis.
+/// * `sidecar_extensions` - A vector of strings that represent the file extensions of sidecars. A file with such an extension belongs to a photo of the same directory, see [`sidecar`].
 /// * `time_zone` - The time zone to assume when a file states no offset. See [`TimeZone`] for details.
 /// * `output_time_zone` - The time zone that the file names show. See [`TimeZone`] for details.
 /// * `action_type` - An `ActionMode` that specifies the type of action to perform on a file after analysis.
@@ -116,6 +118,7 @@ pub struct AnalyzerSettings {
     pub date_format: String,
     pub bracketing_formatting: BracketingFormattingPriority,
     pub extensions: Vec<String>,
+    pub sidecar_extensions: Vec<String>,
     pub time_zone: TimeZone,
     pub output_time_zone: TimeZone,
     #[cfg(feature = "video")]
@@ -276,6 +279,7 @@ impl Analyzer {
         if !analyzer.settings.target_dir.exists() {
             return Err(anyhow!("Target directory does not exist"));
         }
+        analyzer.check_extension_lists()?;
         for source in &analyzer.settings.source_dirs {
             if !source.exists() {
                 return Err(anyhow!("Source directory {source:?} does not exist"));
@@ -283,6 +287,39 @@ impl Analyzer {
         }
 
         Ok(analyzer)
+    }
+
+    /// Refuses an extension that is a photo extension and a sidecar extension
+    /// at the same time.
+    ///
+    /// Such a file has two meanings at once: the analysis sorts it on its own,
+    /// and the pairing sorts it with its owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error that names the first overlapping extension.
+    fn check_extension_lists(&self) -> Result<()> {
+        let sidecars = self
+            .settings
+            .sidecar_extensions
+            .iter()
+            .map(|extension| extension.to_lowercase())
+            .collect::<HashSet<_>>();
+
+        let photos = self.settings.extensions.iter();
+        #[cfg(feature = "video")]
+        let photos = photos.chain(&self.settings.video_extensions);
+
+        let Some(overlap) = photos
+            .map(|extension| extension.to_lowercase())
+            .find(|extension| sidecars.contains(extension))
+        else {
+            return Ok(());
+        };
+
+        Err(anyhow!(
+            "The extension {overlap:?} is in the extension list and in the sidecar extension list. Remove it from the extension list of the photos or videos: a sidecar is sorted together with the photo that owns it."
+        ))
     }
 
     /// Adds a name transformer to the `Analyzer`.
@@ -548,17 +585,21 @@ impl Analyzer {
             .collect::<String>())
     }
 
-    /// Performs the file action specified in the `Analyzer`'s settings on a file.
+    /// Performs the file action specified in the `Analyzer`'s settings on one
+    /// photo and the sidecars it owns.
     ///
-    /// This is the single file path: it analyses, plans, and executes one file
+    /// This is the single unit path: it analyses, plans, and executes one unit
     /// before the next file is touched, so memory stays constant. For a batch of
     /// files use [`target_plan::Planner`] instead, which resolves all names before
     /// the first action runs.
     ///
     /// # Arguments
     ///
-    /// * `path` - A `PathBuf` that represents the path of the file to perform the action on.
-    /// * `bracket_info` - The information regarding file bracketing. Can be extracted with the `get_bracketing_info` method.
+    /// * `unit`: The photo and the sidecars that belong to it.
+    /// * `bracket_info`: The information regarding file bracketing. Can be extracted with the `get_bracketing_info` method.
+    /// * `shared`: The sidecars shared by several photos that wait for their
+    ///   other photos. Use one value for the whole run, and report
+    ///   [`sidecar::SharedSidecars::unsorted`] at its end.
     ///
     /// # Returns
     ///
@@ -570,28 +611,43 @@ impl Analyzer {
     /// * The analysis of the file fails.
     /// * An IO error occurs while analyzing the date
     /// * An IO error occurs while doing the file action
-    pub fn run_file<P: AsRef<Path>>(
+    pub fn run_file(
         &self,
-        path: P,
+        unit: &sidecar::SourceFile,
         bracket_info: &Option<BracketInfo>,
+        shared: &mut sidecar::SharedSidecars,
     ) -> Result<()> {
-        let path = path.as_ref();
+        let path = unit.path.as_path();
 
         let mut data = match self.analyze_context(path) {
-            Ok(None) => return Ok(()), // skip file
+            Ok(None) => {
+                unit.report_unplanned_sidecars("the photo was skipped");
+                return Ok(());
+            }
             Ok(Some(mut result)) => {
                 result.bracket_info = bracket_info.as_ref();
                 result
             }
             Err(err) => {
+                unit.report_unplanned_sidecars("the analysis of the photo failed");
                 error!("Error analyzing file {}: {err}", path.display());
                 return Err(anyhow!("Error analyzing file: {err}"));
             }
         };
 
         let mut planner = target_plan::Planner::streaming(self);
-        let entry = planner.resolve_one(path, &mut data)?;
-        self.execute_entry(&entry)
+        let planning = match planner.resolve_unit(unit, &mut data, shared) {
+            Ok(planning) => planning,
+            Err(err) => {
+                unit.report_unplanned_sidecars("an error occurred while computing photo path");
+                return Err(err);
+            }
+        };
+
+        for (source, err) in &planning.errors {
+            error!("Error processing file {}: {err}", source.display());
+        }
+        self.execute_unit(&planning)
     }
 
     /// Computes the target path of a file from its analysis result.
@@ -898,13 +954,18 @@ impl Analyzer {
     /// because the patterns can differ for each of them. A link that points to
     /// one of its parent directories is skipped, so a link cycle ends.
     ///
+    /// A photo and the sidecars it owns form one [`sidecar::SourceFile`]. Only a
+    /// file with a photo or video extension can own sidecars, and only in its
+    /// own directory. The pairing is the task of `Analyzer::pair_sidecars`.
+    ///
     /// # Arguments
     /// * `directory`: The directory to search for files.
     /// * `recursive`: A boolean that indicates whether to search subdirectories.
     /// * `visited_paths`: The set of resolved file paths that were already
     ///   collected. It is shared across all source directories. Pass an empty set
     ///   on start.
-    /// * `result`: A mutable reference to a vector of `PathBuf` objects that will hold the results.
+    /// * `result`: A mutable reference to a vector of [`sidecar::SourceFile`]
+    ///   objects that will hold the results.
     ///
     /// # Errors
     /// This function will return an error if:
@@ -918,7 +979,7 @@ impl Analyzer {
         directory: P,
         recursive: bool,
         visited_paths: &mut HashSet<PathBuf>,
-        result: &mut Vec<PathBuf>,
+        result: &mut Vec<sidecar::SourceFile>,
     ) -> Result<()> {
         let mut ancestors = HashSet::new();
         self.find_files_in_dir(
@@ -939,6 +1000,10 @@ impl Analyzer {
     /// from the names of the directory entries. Following a link does not
     /// change this path.
     ///
+    /// The whole directory is classified before the first unit is emitted,
+    /// because the sidecar pairing needs the names of every entry. See
+    /// `Analyzer::pair_sidecars`.
+    ///
     /// `visited_paths` holds the resolved file paths that are already in
     /// `result`. `ancestors` holds the resolved paths of the directories on the
     /// current path to the root. A link back to one of them causes endless
@@ -950,7 +1015,7 @@ impl Analyzer {
         recursive: bool,
         visited_paths: &mut HashSet<PathBuf>,
         ancestors: &mut HashSet<PathBuf>,
-        result: &mut Vec<PathBuf>,
+        result: &mut Vec<sidecar::SourceFile>,
     ) -> Result<()> {
         let canonical_directory = directory.canonicalize()?;
         if !ancestors.insert(canonical_directory.clone()) {
@@ -970,87 +1035,341 @@ impl Analyzer {
                 (Err(_), Err(_)) => Ordering::Equal,
             });
         }
-        for entry in entries {
-            let entry = entry?;
-            let path = entry.path();
-            let file_type = entry.file_type()?;
-            let relative_path = relative_directory.join(entry.file_name());
-            let is_dir = if file_type.is_symlink() {
-                path.is_dir()
-            } else {
-                file_type.is_dir()
-            };
-            if is_dir {
-                if recursive {
-                    if file_type.is_symlink() && self.settings.dont_follow_symlinked_dirs {
-                        debug!("Skipping symbolic link to directory: {}", path.display());
-                        continue;
-                    }
-                    debug!("Processing subfolder: {}", path.display());
-                    self.find_files_in_dir(
-                        &path,
-                        &relative_path,
-                        recursive,
-                        visited_paths,
-                        ancestors,
-                        result,
-                    )?;
-                }
-            } else {
-                if file_type.is_symlink() && self.settings.dont_follow_symlinked_files {
-                    debug!("Skipping symbolic link to file: {}", path.display());
+
+        let entries = entries
+            .into_iter()
+            .map(|entry| self.classify_entry(entry?, relative_directory))
+            .collect::<std::io::Result<Vec<ScanEntry>>>()?;
+        let pairings = self.pair_sidecars(&entries);
+        // The position in `result` of the unit of each owner entry.
+        let mut units = HashMap::new();
+
+        for (position, entry) in entries.iter().enumerate() {
+            if entry.is_dir {
+                if !recursive {
                     continue;
                 }
-                let path = match path.canonicalize() {
-                    Ok(path) => path,
-                    Err(err) => {
-                        warn!("Skipping file {}: {err}", path.display());
-                        continue;
-                    }
-                };
-                let path_no_prefix = format!(
-                    "{}{}",
-                    std::path::MAIN_SEPARATOR_STR,
-                    relative_path.display()
+                if entry.is_symlink && self.settings.dont_follow_symlinked_dirs {
+                    debug!(
+                        "Skipping symbolic link to directory: {}",
+                        entry.path.display()
+                    );
+                    continue;
+                }
+                debug!("Processing subfolder: {}", entry.path.display());
+                self.find_files_in_dir(
+                    &entry.path,
+                    &entry.relative_path,
+                    recursive,
+                    visited_paths,
+                    ancestors,
+                    result,
+                )?;
+                continue;
+            }
+
+            if entry.skipped {
+                debug!("Skipping symbolic link to file: {}", entry.path.display());
+                continue;
+            }
+
+            if pairings.claimed[position] {
+                trace!("Claimed as a sidecar: {}", entry.path.display());
+                continue;
+            }
+
+            if !entry.included {
+                continue;
+            }
+
+            if entry.is_sidecar {
+                info!(
+                    "The sidecar {} has no photo of the same name in its directory, so it is not sorted as a sidecar.",
+                    entry.path.display()
                 );
-                trace!("Found file: {path_no_prefix}");
+            }
 
-                let mut include_it = self.settings.included_files.is_empty();
-                for include_pattern in &self.settings.included_files {
-                    let matching = include_pattern.is_match(path_no_prefix.as_str());
-                    trace!(
-                        " - Include pattern: {} {}",
-                        include_pattern.as_str(),
-                        if matching { "[INCLUDE]" } else { "" }
-                    );
-                    include_it = include_it || matching;
-                }
+            let Some(path) = claim_path(&entry.path, visited_paths, "file") else {
+                continue;
+            };
+            trace!(" -> Included file: {path:?}");
 
-                let mut exclude_it = false;
-                for exclude_pattern in &self.settings.excluded_files {
-                    let matching = exclude_pattern.is_match(path_no_prefix.as_str());
-                    trace!(
-                        " - Exclude pattern: {} {}",
-                        exclude_pattern.as_str(),
-                        if matching { "[EXCLUDE]" } else { "" }
-                    );
-                    exclude_it = exclude_it || matching;
-                }
+            let sidecars = pairings.sidecars[position]
+                .iter()
+                .filter_map(|(sidecar_position, form)| {
+                    let path =
+                        claim_path(&entries[*sidecar_position].path, visited_paths, "sidecar")?;
+                    trace!(" - Sidecar: {path:?}");
+                    Some(sidecar::Sidecar::new(path, *form))
+                })
+                .collect();
 
-                if include_it && !exclude_it {
-                    if !visited_paths.insert(path.clone()) {
-                        debug!("Skipping file that was already found: {}", path.display());
-                        continue;
-                    }
-                    trace!(" -> Included file: {path:?}");
-                    result.push(path);
-                }
+            units.insert(position, result.len());
+            result.push(sidecar::SourceFile {
+                path,
+                sidecars,
+                shared: Vec::new(),
+            });
+        }
+
+        for (sidecar_position, owners) in &pairings.shared {
+            let owners = owners
+                .iter()
+                .filter_map(|owner| units.get(owner).copied())
+                .collect::<Vec<_>>();
+            if owners.is_empty() {
+                continue;
+            }
+            let Some(path) = claim_path(&entries[*sidecar_position].path, visited_paths, "sidecar")
+            else {
+                continue;
+            };
+            trace!(" - Shared sidecar: {path:?}");
+
+            let shared = Arc::new(sidecar::SharedSidecar {
+                sidecar: sidecar::Sidecar::new(path, sidecar::SidecarForm::Stem),
+                owners: owners
+                    .iter()
+                    .map(|unit| result[*unit].path.clone())
+                    .collect(),
+            });
+            for unit in owners {
+                result[unit].shared.push(Arc::clone(&shared));
             }
         }
 
         ancestors.remove(&canonical_directory);
         Ok(())
     }
+
+    /// Reads one directory entry and decides how the scan treats it.
+    fn classify_entry(
+        &self,
+        entry: DirEntry,
+        relative_directory: &Path,
+    ) -> std::io::Result<ScanEntry> {
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        let name = entry.file_name();
+        let relative_path = relative_directory.join(&name);
+        let is_symlink = file_type.is_symlink();
+        let is_dir = if is_symlink {
+            path.is_dir()
+        } else {
+            file_type.is_dir()
+        };
+
+        let skipped = !is_dir && is_symlink && self.settings.dont_follow_symlinked_files;
+        let (matches_include, excluded) = if is_dir || skipped {
+            (false, false)
+        } else {
+            self.match_file_patterns(&relative_path)
+        };
+        let included = matches_include && !excluded;
+        let extension = Path::new(&name).extension();
+        let is_owner = included && self.is_valid_extension(extension).unwrap_or(false);
+        let is_sidecar = !is_dir && self.is_sidecar_extension(extension);
+
+        Ok(ScanEntry {
+            path,
+            name,
+            relative_path,
+            is_dir,
+            is_symlink,
+            skipped,
+            included,
+            excluded,
+            is_owner,
+            is_sidecar,
+        })
+    }
+
+    /// Whether `extension` is in [`AnalyzerSettings::sidecar_extensions`],
+    /// ignoring case.
+    fn is_sidecar_extension(&self, extension: Option<&OsStr>) -> bool {
+        let Some(extension) = extension.and_then(OsStr::to_str) else {
+            return false;
+        };
+        self.settings
+            .sidecar_extensions
+            .iter()
+            .any(|sidecar| sidecar.eq_ignore_ascii_case(extension))
+    }
+
+    /// Checks the include and exclude patterns for a file of a source directory.
+    ///
+    /// Returns whether an include pattern matches, or there is none, and
+    /// whether an exclude pattern matches.
+    fn match_file_patterns(&self, relative_path: &Path) -> (bool, bool) {
+        let path_no_prefix = format!(
+            "{}{}",
+            std::path::MAIN_SEPARATOR_STR,
+            relative_path.display()
+        );
+        trace!("Found file: {path_no_prefix}");
+
+        let mut include_it = self.settings.included_files.is_empty();
+        for include_pattern in &self.settings.included_files {
+            let matching = include_pattern.is_match(path_no_prefix.as_str());
+            trace!(
+                " - Include pattern: {} {}",
+                include_pattern.as_str(),
+                if matching { "[INCLUDE]" } else { "" }
+            );
+            include_it = include_it || matching;
+        }
+
+        let mut exclude_it = false;
+        for exclude_pattern in &self.settings.excluded_files {
+            let matching = exclude_pattern.is_match(path_no_prefix.as_str());
+            trace!(
+                " - Exclude pattern: {} {}",
+                exclude_pattern.as_str(),
+                if matching { "[EXCLUDE]" } else { "" }
+            );
+            exclude_it = exclude_it || matching;
+        }
+
+        (include_it, exclude_it)
+    }
+
+    /// Pairs the entries of one directory with the sidecars they own.
+    ///
+    /// Only an entry that passes the patterns and has a photo or video
+    /// extension can own a sidecar. A sidecar does not need to match an include
+    /// pattern, because it follows its photo, but an exclude pattern that
+    /// matches it keeps it in place.
+    fn pair_sidecars(&self, entries: &[ScanEntry]) -> Pairings {
+        let mut pairings = Pairings {
+            sidecars: vec![Vec::new(); entries.len()],
+            shared: Vec::new(),
+            claimed: vec![false; entries.len()],
+        };
+        if self.settings.sidecar_extensions.is_empty() {
+            return pairings;
+        }
+
+        let mut index = sidecar::NameIndex::default();
+        let mut owners_per_stem: HashMap<String, usize> = HashMap::new();
+        for (position, entry) in entries.iter().enumerate() {
+            if entry.is_dir {
+                continue;
+            }
+            index.add(&entry.name, position);
+            if !entry.is_owner {
+                continue;
+            }
+            let stem = Path::new(&entry.name).file_stem().unwrap_or_default();
+            *owners_per_stem
+                .entry(stem.to_string_lossy().to_lowercase())
+                .or_default() += 1;
+        }
+
+        let claimable = |position: usize| {
+            let entry = &entries[position];
+            if entry.skipped || entry.excluded {
+                debug!(
+                    "Not pairing the sidecar {}: it is excluded or skipped by the symlink options",
+                    entry.path.display()
+                );
+                return false;
+            }
+            true
+        };
+
+        // By position of the sidecar, the positions of the owners that share it.
+        let mut shared: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (position, entry) in entries.iter().enumerate() {
+            if !entry.is_owner {
+                continue;
+            }
+            let pairing = sidecar::pair(
+                &entry.name,
+                &self.settings.sidecar_extensions,
+                &index,
+                &owners_per_stem,
+            );
+            for (sidecar_position, form) in pairing.sidecars {
+                if pairings.claimed[sidecar_position] || !claimable(sidecar_position) {
+                    continue;
+                }
+                pairings.claimed[sidecar_position] = true;
+                pairings.sidecars[position].push((sidecar_position, form));
+            }
+            for sidecar_position in pairing.shared {
+                shared.entry(sidecar_position).or_default().push(position);
+            }
+        }
+
+        for (sidecar_position, owners) in shared {
+            if pairings.claimed[sidecar_position] || !claimable(sidecar_position) {
+                continue;
+            }
+            pairings.claimed[sidecar_position] = true;
+            pairings.shared.push((sidecar_position, owners));
+        }
+
+        pairings
+    }
+}
+
+/// Records the resolved path of a file found by the scan in `visited_paths`.
+///
+/// Returns `None` when the path cannot be resolved, or when the scan already
+/// found the file under another name.
+fn claim_path(path: &Path, visited_paths: &mut HashSet<PathBuf>, kind: &str) -> Option<PathBuf> {
+    let resolved = match path.canonicalize() {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            warn!("Skipping {kind} {}: {err}", path.display());
+            return None;
+        }
+    };
+    if !visited_paths.insert(resolved.clone()) {
+        debug!(
+            "Skipping {kind} that was already found: {}",
+            resolved.display()
+        );
+        return None;
+    }
+    Some(resolved)
+}
+
+/// One entry of a directory, as the scan sees it.
+struct ScanEntry {
+    /// The path of the entry.
+    path: PathBuf,
+    /// The file name of the entry.
+    name: OsString,
+    /// The path relative to the source directory.
+    relative_path: PathBuf,
+    /// Whether the entry is a directory, following a symbolic link.
+    is_dir: bool,
+    /// Whether the entry itself is a symbolic link.
+    is_symlink: bool,
+    /// Whether the symlink options leave the entry alone.
+    skipped: bool,
+    /// Whether the entry passes the include and exclude patterns.
+    included: bool,
+    /// Whether an exclude pattern matches the entry.
+    excluded: bool,
+    /// Whether the entry is a photo or a video that can own sidecars.
+    is_owner: bool,
+    /// Whether the entry is a file with a sidecar extension.
+    is_sidecar: bool,
+}
+
+/// The sidecars that the entries of one directory own.
+#[derive(Default)]
+struct Pairings {
+    /// For each entry position, the sidecars it owns alone, as the position of
+    /// the sidecar entry and the form of its name.
+    sidecars: Vec<Vec<(usize, sidecar::SidecarForm)>>,
+    /// The sidecars shared by several owners, as the position of the sidecar
+    /// entry and the positions of its owners.
+    shared: Vec<(usize, Vec<usize>)>,
+    /// For each entry position, whether an owner claimed the entry.
+    claimed: Vec<bool>,
 }
 
 mod exifutils;

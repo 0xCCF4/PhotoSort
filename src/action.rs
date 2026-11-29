@@ -1,5 +1,4 @@
 use anyhow::{anyhow, Result};
-use filetime::FileTime;
 use log::{debug, error, info, trace};
 use std::fmt::{Display, Formatter};
 use std::fs;
@@ -231,10 +230,13 @@ fn copy_into_reserved<A: AsRef<Path>, B: AsRef<Path>>(source: A, target: B) -> s
         return Err(std::io::Error::other("File copy failed"));
     }
 
-    let mtime = FileTime::from_last_modification_time(&metadata);
-    let atime = FileTime::from_last_access_time(&metadata);
-
-    filetime::set_file_times(target, atime, mtime)?;
+    let times = fs::FileTimes::new()
+        .set_accessed(metadata.accessed()?)
+        .set_modified(metadata.modified()?);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(target)?
+        .set_times(times)?;
 
     Ok(())
 }

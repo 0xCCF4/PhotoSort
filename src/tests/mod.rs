@@ -2,6 +2,8 @@
 
 mod fast_order;
 mod patterns;
+mod sidecar_targets;
+mod sidecars;
 mod symlink_options;
 mod symlinks;
 mod target_plan;
