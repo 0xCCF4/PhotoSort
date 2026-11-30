@@ -53,5 +53,5 @@ jobs:
           - nixos-unstable
     steps:
       - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
       - run: timeout 5m nix build github:0xCCF4/PhotoSort -L --no-update-lock-file --no-write-lock-file --override-input nixpkgs github:nixos/nixpkgs/${{ matrix.nixpkgs }}
